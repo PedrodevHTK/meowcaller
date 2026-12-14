@@ -535,6 +535,7 @@ func (s *fcbState) cloneFrom(o *fcbState) {
 
 // CelpEncoder is the persistent encode-side CELP state.
 type CelpEncoder struct {
+	fcbScratch     *fcbSearchScratch
 	stateWghtBuf   []float32
 	stateErrLpcSyn [SmplLPCOrder]float32
 	hanningWin     []float32
@@ -739,6 +740,26 @@ func newFcbSearchScratch() *fcbSearchScratch {
 	}
 }
 
+// reset returns the scratch to the state newFcbSearchScratch builds, so one
+// allocation serves every subframe of the encoder.
+func (sc *fcbSearchScratch) reset() {
+	for _, states := range sc.fcbStates {
+		for i := range states {
+			clear(states[i].pulsePositions)
+			clear(states[i].pulseSigns)
+			clear(states[i].num)
+			clear(states[i].den)
+		}
+	}
+	sc.readIdx, sc.writeIdx = 0, 1
+	clear(sc.fcbs)
+	sc.fcbsSize = 0
+	clear(sc.fcbCandidates)
+	sc.fcbCandidatesSize = 0
+	clear(sc.uniqueSgntr)
+	sc.uniqueSgntrSize = 0
+}
+
 func (sc *fcbSearchScratch) swapRw() { sc.readIdx, sc.writeIdx = sc.writeIdx, sc.readIdx }
 
 func (sc *fcbSearchScratch) isUnique(sgntr uint64) bool {
@@ -876,7 +897,12 @@ func (e *CelpEncoder) smplFcbSearchDeldec(d []float32, pitchSharp float32, lag i
 	pulses *[smplCelpMaxRates][smplMaxPulsesPerSf]int16, nPulses *[smplCelpMaxRates]int16, wnrg, gainFromSearch, fcbWnrg *[smplCelpMaxRates]float32) {
 	// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/ed12f359a086b28e807ba236f0977af1000859fe/wacore/src/voip/mlow/smpl_celp.rs#L1247-L1494
 	fcbSubfrlen := e.fcbSubfrlen
-	sc := newFcbSearchScratch()
+	if e.fcbScratch == nil {
+		e.fcbScratch = newFcbSearchScratch()
+	} else {
+		e.fcbScratch.reset()
+	}
+	sc := e.fcbScratch
 
 	dNew := make([]float32, smplMaxSfLen)
 	dAbs := make([]float32, smplMaxSfLen)

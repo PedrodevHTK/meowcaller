@@ -1,6 +1,9 @@
 package mlow
 
-import "math"
+import (
+	"math"
+	"sync"
+)
 
 // cpx is a single-precision complex value.
 //
@@ -38,7 +41,12 @@ func smallestFactor(n int) int {
 
 // fftRec is the recursive mixed-radix Cooley-Tukey DFT. sign is -1 forward, +1
 // inverse (unnormalized). x holds n inputs at the given stride; out is contiguous.
-func fftRec(x []cpx, stride, n int, sign float32, out []cpx) {
+// scratch holds at least 2n values; it is overwritten.
+//
+// The twiddle factors come from tables built with the very expressions the
+// reference evaluates inline, so every product, and so the output, keeps the
+// same bits; only the repeated math.Cos/math.Sin calls go away.
+func fftRec(x []cpx, stride, n int, sign float32, out, scratch []cpx) {
 	// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/674e85164b35ca19115dfebcf605708d15951ee7/wacore/src/voip/mlow/smpl_perc.rs#L362-L405
 	if n == 1 {
 		out[0] = x[0]
@@ -46,40 +54,98 @@ func fftRec(x []cpx, stride, n int, sign float32, out []cpx) {
 	}
 	p := smallestFactor(n)
 	if p == n {
+		w := dftTwiddles(n, sign)
 		for k := 0; k < n; k++ {
 			var acc cpx
-			angK := sign * 2.0 * smplPI * float32(k) / float32(n)
+			row := w[k*n : (k+1)*n]
 			for j := 0; j < n; j++ {
-				ang := angK * float32(j)
-				w := cpx{re: float32(math.Cos(float64(ang))), im: float32(math.Sin(float64(ang)))}
-				acc = acc.add(x[j*stride].mul(w))
+				acc = acc.add(x[j*stride].mul(row[j]))
 			}
 			out[k] = acc
 		}
 		return
 	}
 	m := n / p
-	sub := make([]cpx, n)
+	sub, rest := scratch[:n], scratch[n:]
 	for q := 0; q < p; q++ {
-		fftRec(x[q*stride:], stride*p, m, sign, sub[q*m:(q+1)*m])
+		fftRec(x[q*stride:], stride*p, m, sign, sub[q*m:(q+1)*m], rest)
 	}
+	tw := mixTwiddles(n, p, sign)
 	for k := 0; k < n; k++ {
 		kmod := k % m
 		var acc cpx
+		row := tw[k*p : (k+1)*p]
 		for q := 0; q < p; q++ {
-			ang := sign * 2.0 * smplPI * float32(k) * float32(q) / float32(n)
-			tw := cpx{re: float32(math.Cos(float64(ang))), im: float32(math.Sin(float64(ang)))}
-			acc = acc.add(sub[q*m+kmod].mul(tw))
+			acc = acc.add(sub[q*m+kmod].mul(row[q]))
 		}
 		out[k] = acc
 	}
+}
+
+type twiddleKey struct {
+	n, p int
+	sign float32
+}
+
+// twiddles caches the factor tables by size; the encoder only meets a few
+// sizes (512 and 576 and their factors), so the cache stays small.
+var twiddles sync.Map // twiddleKey -> []cpx
+
+// dftTwiddles is the n×n table of the direct DFT branch: w[k*n+j].
+func dftTwiddles(n int, sign float32) []cpx {
+	key := twiddleKey{n: n, p: 0, sign: sign}
+	if v, ok := twiddles.Load(key); ok {
+		return v.([]cpx)
+	}
+	w := make([]cpx, n*n)
+	for k := 0; k < n; k++ {
+		angK := sign * 2.0 * smplPI * float32(k) / float32(n)
+		for j := 0; j < n; j++ {
+			ang := angK * float32(j)
+			w[k*n+j] = cpx{re: float32(math.Cos(float64(ang))), im: float32(math.Sin(float64(ang)))}
+		}
+	}
+	v, _ := twiddles.LoadOrStore(key, w)
+	return v.([]cpx)
+}
+
+// mixTwiddles is the n×p table of the combining step: w[k*p+q].
+func mixTwiddles(n, p int, sign float32) []cpx {
+	key := twiddleKey{n: n, p: p, sign: sign}
+	if v, ok := twiddles.Load(key); ok {
+		return v.([]cpx)
+	}
+	w := make([]cpx, n*p)
+	for k := 0; k < n; k++ {
+		for q := 0; q < p; q++ {
+			ang := sign * 2.0 * smplPI * float32(k) * float32(q) / float32(n)
+			w[k*p+q] = cpx{re: float32(math.Cos(float64(ang))), im: float32(math.Sin(float64(ang)))}
+		}
+	}
+	v, _ := twiddles.LoadOrStore(key, w)
+	return v.([]cpx)
+}
+
+// cpxPool recycles FFT work buffers. Every user overwrites the whole buffer
+// before reading it, so recycled contents never reach the output.
+var cpxPool = sync.Pool{New: func() any { return new([]cpx) }}
+
+func getCpx(n int) *[]cpx {
+	p := cpxPool.Get().(*[]cpx)
+	if cap(*p) < n {
+		*p = make([]cpx, n)
+	}
+	*p = (*p)[:n]
+	return p
 }
 
 // cfft computes the complex FFT of a mixed-radix length into out. sign=-1 forward,
 // +1 inverse.
 func cfft(input, out []cpx, sign float32) {
 	// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/674e85164b35ca19115dfebcf605708d15951ee7/wacore/src/voip/mlow/smpl_perc.rs#L408-L412
-	fftRec(input, 1, len(input), sign, out)
+	scratch := getCpx(2 * len(input))
+	fftRec(input, 1, len(input), sign, out, *scratch)
+	cpxPool.Put(scratch)
 }
 
 // rfftForwardOrdered is the forward real FFT of n real samples, re-packed into the
@@ -88,11 +154,12 @@ func cfft(input, out []cpx, sign float32) {
 func rfftForwardOrdered(time, f []float32) {
 	// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/674e85164b35ca19115dfebcf605708d15951ee7/wacore/src/voip/mlow/smpl_perc.rs#L416-L432
 	n := len(time)
-	cin := make([]cpx, n)
+	buf := getCpx(2 * n)
+	defer cpxPool.Put(buf)
+	cin, spec := (*buf)[:n], (*buf)[n:]
 	for i := 0; i < n; i++ {
-		cin[i].re = time[i]
+		cin[i] = cpx{re: time[i]}
 	}
-	spec := make([]cpx, n)
 	cfft(cin, spec, -1.0)
 	f[0] = spec[0].re
 	f[1] = spec[n/2].re
